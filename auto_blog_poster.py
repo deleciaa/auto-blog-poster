@@ -1,14 +1,17 @@
 """
-멀티 플랫폼 & 한/영 듀얼 자동 포스팅 최종본
+멀티 플랫폼 & 한/영 듀얼 자동 포스팅 완성본
 
 1. [it_news]     🌐 [오늘의 Tech Top 10] 전 세계 IT·테크 핵심 뉴스 + 실무 분석
 2. [it_easy]     🌐 [테크 상식] 최신 테크 키워드를 쉽게 풀어쓴 해설
-3. [family_trip] [주말 나들이] 7살 딸·5살 아들과 함께한 아빠의 실전 정복기
+3. [family_trip] [주말 나들이] 아빠가 조사해 정리한 실전 나들이 가이드
 
 - Gemini 1회 호출로 한국어(KO) + 영어(EN) 동시 생성
 - 429/503 시 지수 백오프 후 대체 모델 자동 전환
+- 원고 후처리: UI 문구·작성 지시문 제거, 이미지 태그 개수 검증
+- 이미지
+  · it_news / it_easy: Wikimedia → Pexels → Pixabay → Unsplash → (선택) DuckDuckGo → AI 생성
+  · family_trip: 수동 매핑 → 한국관광공사 TourAPI → Wikimedia(장소명 일치) → AI 일러스트(캡션 명시)
 - 티스토리(TinyMCE 직접 주입), WordPress, Velog 발행
-- 실제 사진 우선 이미지 수집: Wikimedia Commons → Pexels → Pixabay → Unsplash → (선택) DuckDuckGo → AI 이미지
 - 발행 성공 시에만 기발행 이력 저장 (dry-run은 이력 미저장)
 - 텔레그램 리포트 (줄 단위 분할로 HTML 태그 보호)
 """
@@ -52,7 +55,6 @@ except ImportError:
 KST = timezone(timedelta(hours=9))
 NOW_KST = datetime.now(KST)
 TODAY_KO = f"{NOW_KST.month}월 {NOW_KST.day}일"
-TODAY_EN = NOW_KST.strftime("%B %d, %Y")
 
 LOG_DIR = os.path.abspath("./logs")
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -74,6 +76,8 @@ IMAGE_SOURCE = (env("IMAGE_SOURCE", "real") or "real").lower()
 UNSPLASH_ACCESS_KEY = env("UNSPLASH_ACCESS_KEY")
 PEXELS_API_KEY = env("PEXELS_API_KEY")
 PIXABAY_API_KEY = env("PIXABAY_API_KEY")
+TOUR_API_KEY = env("TOUR_API_KEY")
+PLACE_IMAGE_MAP_PATH = "place_images.json"
 
 # 티스토리 설정
 TISTORY_IT_BLOG_NAME = env("TISTORY_IT_BLOG_NAME") or "aaroneom"
@@ -143,7 +147,7 @@ def strip_non_bmp(text):
 
 
 # ---------------------------------------------------------
-# 2. 이미지 수집 (실제 사진 우선 → AI 이미지 폴백)
+# 2. 이미지 수집
 # ---------------------------------------------------------
 _used_images = set()
 
@@ -162,20 +166,22 @@ def _is_image_reachable(url):
 
 
 def get_free_ai_image(en_prompt):
+    """LLM(AI) 이미지 생성 - Pollinations(flux) 사용"""
     seed = random.randint(1000, 999999)
     full_prompt = f"{en_prompt}, editorial illustration, clean modern style, high quality, no text, no watermark"
     url = (
         f"https://image.pollinations.ai/prompt/{quote(full_prompt)}"
         f"?width=1200&height=675&model=flux&seed={seed}&nologo=true"
     )
-    log.info("   🎨 무료 AI 이미지 생성: '%s'", en_prompt)
+    log.info("   🎨 AI 이미지 생성: '%s'", en_prompt)
     time.sleep(3)
     if _is_image_reachable(url):
         return url, "AI Illustration (Pollinations.ai)"
     raise RuntimeError("Pollinations 응답 지연")
 
 
-def _search_wikimedia(q):
+def _search_wikimedia(q, min_ratio=0.0):
+    """CC/퍼블릭 도메인 실사진만 채택. min_ratio로 장소명 일치도를 강제합니다."""
     try:
         r = requests.get(
             "https://commons.wikimedia.org/w/api.php",
@@ -190,7 +196,8 @@ def _search_wikimedia(q):
         )
         r.raise_for_status()
         pages = (r.json().get("query") or {}).get("pages", {})
-        words = [w.lower() for w in re.findall(r"[A-Za-z0-9]+", q) if len(w) > 2]
+        words = [w.lower() for w in re.findall(r"[A-Za-z0-9가-힣]+", q)
+                 if len(w) > 1 and w.lower() != "korea"]
         for p in sorted(pages.values(), key=lambda x: x.get("index", 0)):
             ii = (p.get("imageinfo") or [{}])[0]
             if ii.get("mime") not in ("image/jpeg", "image/png"):
@@ -200,7 +207,9 @@ def _search_wikimedia(q):
                 continue
             url = ii.get("thumburl") or ii.get("url")
             title_clean = p.get("title", "").lower()
-            if url and url not in _used_images and any(w in title_clean for w in words):
+            hit = sum(1 for w in words if w in title_clean)
+            ratio = hit / len(words) if words else 0
+            if url and url not in _used_images and hit > 0 and ratio >= min_ratio:
                 _used_images.add(url)
                 return url, f"Wikimedia Commons ({lic})"
     except Exception as e:
@@ -290,24 +299,120 @@ def _search_duckduckgo(q):
     return None
 
 
-def get_image(en_keyword):
+def _norm(s):
+    return re.sub(r"\s+", "", s or "").lower()
+
+
+def _search_tourapi(ko_name):
+    """한국관광공사 국문 관광정보 서비스: 장소명이 일치하는 관광지의 실제 사진만 사용"""
+    if not TOUR_API_KEY:
+        return None
+    base = "https://apis.data.go.kr/B551011/KorService2"
+    common = {"serviceKey": TOUR_API_KEY, "MobileOS": "ETC", "MobileApp": "AutoPost", "_type": "json"}
+
+    # 전체 명칭 → 공백 기준 토큰(긴 것 우선) 순으로 검색
+    tokens = sorted([t for t in ko_name.split() if len(t) >= 2], key=len, reverse=True)
+    candidates = [ko_name] + [t for t in tokens if t != ko_name]
+
+    try:
+        for keyword in candidates:
+            r = requests.get(
+                f"{base}/searchKeyword2",
+                params={**common, "keyword": keyword, "numOfRows": 10, "pageNo": 1},
+                timeout=10,
+            )
+            r.raise_for_status()
+            items = ((r.json().get("response") or {}).get("body") or {}).get("items") or {}
+            places = items.get("item", []) if isinstance(items, dict) else []
+            target = _norm(ko_name)
+
+            for place in places:
+                title = _norm(place.get("title", ""))
+                if not title:
+                    continue
+                # 장소명 일치: 어느 한쪽이 다른 쪽을 포함해야 함 (최소 2글자 이상)
+                if len(title) < 2 or not (title in target or target in title):
+                    continue
+                cid = place.get("contentid")
+                if not cid:
+                    continue
+
+                d = requests.get(
+                    f"{base}/detailImage2",
+                    params={**common, "contentId": cid, "imageYN": "Y", "numOfRows": 10, "pageNo": 1},
+                    timeout=10,
+                )
+                d.raise_for_status()
+                imgs = ((d.json().get("response") or {}).get("body") or {}).get("items") or {}
+                imgs = imgs.get("item", []) if isinstance(imgs, dict) else []
+                for img in imgs:
+                    url = img.get("originimgurl")
+                    if url and url not in _used_images:
+                        _used_images.add(url)
+                        return url, "한국관광공사 TourAPI 제공 사진"
+    except Exception as e:
+        log.warning("   ⚠️ TourAPI 검색 실패: %s", e)
+    return None
+
+
+def _load_manual_places():
+    if os.path.exists(PLACE_IMAGE_MAP_PATH):
+        try:
+            with open(PLACE_IMAGE_MAP_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception as e:
+            log.warning("   ⚠️ place_images.json 로드 실패: %s", e)
+    return {}
+
+
+def _get_trip_image(ko_kw, en_kw):
+    """나들이 글 전용: 실제 장소 사진 → 실패 시 AI 일러스트(캡션에 명시)"""
+    manual = _load_manual_places()
+    for key in (ko_kw, en_kw):
+        if manual.get(key):
+            return manual[key], "공식 제공 사진"
+
+    res = _search_tourapi(ko_kw)
+    if res:
+        return res
+
+    res = _search_wikimedia(en_kw, min_ratio=0.6) or _search_wikimedia(ko_kw, min_ratio=0.6)
+    if res:
+        return res
+
+    log.info("   🎨 장소 실사진 없음 → AI 일러스트 생성: %s", ko_kw)
+    try:
+        url, _ = get_free_ai_image(f"{en_kw}, Korea, scenic atmosphere, family friendly")
+        return url, "AI 생성 일러스트 (실제 장소 사진 아님)"
+    except Exception as e:
+        log.warning("   ⚠️ AI 이미지 생성 실패: %s", e)
+        return None
+
+
+def get_image(ko_kw, en_kw, category_key):
     if IMAGE_SOURCE == "none":
         return None
 
+    if category_key == "family_trip":
+        return _get_trip_image(ko_kw, en_kw)
+
+    # IT 카테고리: 실사진 우선 → AI 생성 폴백
     fetchers = [_search_wikimedia, _search_pexels, _search_pixabay, _search_unsplash]
     if IMAGE_SOURCE == "real_web":
         fetchers.append(_search_duckduckgo)
 
     for fn in fetchers:
         try:
-            res = fn(en_keyword)
+            res = fn(en_kw)
             if res:
                 return res
         except Exception:
             pass
 
     try:
-        return get_free_ai_image(en_keyword)
+        return get_free_ai_image(en_kw)
     except Exception as e:
         log.warning("   ⚠️ 모든 이미지 소스 실패: %s", e)
         return None
@@ -370,6 +475,7 @@ COMMON_RULES = """
 - 영문본(EN)은 번역이 아니라 영어권 독자를 위해 처음부터 다시 쓴 글이어야 합니다.
 - AI 번역투 금지. 문장은 짧고 명확하게, 한 문단은 3~4문장 이내로 쓰세요.
 - 본문 중간에 [IMG: ...] 태그를 정확히 2개 넣고, 태그 위치는 해당 소제목 내용과 맞추세요.
+- 작성 지시문(예: '~을 지키세요', '~표를 넣으세요')을 본문에 절대 출력하지 마세요. 본문에는 완성된 글만 남기세요.
 """
 
 OUTPUT_FORMAT = """
@@ -403,23 +509,49 @@ Google 검색 도구로 {TODAY_KO}(2026년 기준) 전 세계와 국내 IT·테�
 4순위: 국내 기업(삼성, SK, 네이버, 카카오, 통신사 등)의 의미 있는 기술 발표
 - 단순 제품 출시 소식이나 광고성 기사는 제외하세요.
 - 10개 주제가 서로 겹치지 않도록 고르세요.
+- 수치와 고유명사는 반드시 검색 결과의 원문 보도와 일치해야 합니다. 확인이 안 되면 해당 수치를 빼세요.
 
-[본문 구성]
-1. 도입: 오늘 뉴스의 흐름을 한 문단으로 요약 (무엇이 달라지고 있는지)
-2. ## 오늘의 핵심 요약: 3줄 불릿
-3. ## Top 10 뉴스 분석: 번호 항목마다 아래 형식을 지키세요.
-   **N. 뉴스 제목**
-   - 무슨 일: 사실 2문장 (기업명, 수치, 시점 포함)
-   - 왜 중요한가: 인프라·기업 IT 담당자 관점의 해석 1~2문장
-   - 전문가 논평: 실무 경험에 기반한 한 줄 평가
-4. ## 이슈 간 연결고리 분석: 여러 뉴스가 하나의 흐름으로 어떻게 이어지는지 설명하고, 아래 표를 1개 넣으세요.
-   | 영역 | 현재 상황 | 향후 3~6개월 전망 | 실무 대응 포인트 |
-5. ## 실무자를 위한 액션 아이템: 기업 IT팀·개발자·투자자 관점 체크리스트 3~4개
-6. ## 마무리 체크포인트: 다음 주 주목할 변수 2가지
+[작성 지시 - 출력하지 마세요]
+- 아래 [출력 본문 뼈대]의 제목(## 등)과 형식만 그대로 사용하세요.
+- 괄호 안 설명이나 이 지시문 자체를 본문에 옮기지 마세요.
+- 이미지 태그는 본문에 정확히 2개만 넣으세요. 영문 기업명·제품명·기술명을 씁니다. 예: [IMG: NVIDIA Blackwell GPU server rack]
+- TAGS는 핵심 키워드(기업, 기술명 등)를 한국어 5개, 영어 5개로 쓰세요.
+
+[출력 본문 뼈대]
+(도입 문단 1개: 오늘 뉴스 흐름을 3~4문장으로 요약)
+
+## 오늘의 핵심 요약
+- 핵심 포인트 1
+- 핵심 포인트 2
+- 핵심 포인트 3
+
+## Top 10 뉴스 분석
+
+**1. 뉴스 제목**
+- 무슨 일: 사실 2문장 (기업명, 수치, 발표 시점 포함)
+- 왜 중요한가: 인프라·기업 IT 담당자 관점의 해석 1~2문장
+- 전문가 논평: 실무 경험에 기반한 한 줄 평가
+
+(2번부터 10번까지 같은 형식으로 반복)
+
+## 이슈 간 연결고리 분석
+(여러 뉴스가 하나의 흐름으로 어떻게 이어지는지 문단 2~3개로 설명)
+
+| 영역 | 현재 상황 | 향후 3~6개월 전망 | 실무 대응 포인트 |
+|---|---|---|---|
+| (영역명) | (내용) | (내용) | (내용) |
+(영역 3~4행)
+
+## 실무자를 위한 액션 아이템
+- 기업 IT팀: 실행 항목 1문장
+- 개발자: 실행 항목 1문장
+- 투자자: 점검 항목 1문장
+
+## 마무리 체크포인트
+- 다음 주 주목할 변수 1
+- 다음 주 주목할 변수 2
 
 [톤] 확신 있는 전문가의 어조로 쓰되, "~라고 봅니다", "현장에서는 ~로 체감됩니다"처럼 관점을 드러내고 근거 없는 예측은 피하세요.
-[IMG 태그 규칙] 본문에서 실제로 다룬 기업명·제품명·기술명을 영문으로 쓰세요. 예: [IMG: NVIDIA Blackwell GPU server rack]
-[TAGS 규칙] 오늘의 핵심 키워드(인물, 기업, 기술명 등)를 한국어 5개, 영어 5개로 쓰세요.
 
 {COMMON_RULES}
 
@@ -443,19 +575,45 @@ Google 검색으로 {TODAY_KO}(2026년 기준) 최근 테크 업계와 과학계
 - 스마트폰, 결제, 자동차, 의료, 게임, 가전 등 일상과 연결되는 기술
 - 예시: 온디바이스 AI, HBM 메모리, 유리기판, 양자 내성 암호, 위성 인터넷, 에이전틱 AI
 
-[본문 구성]
-1. 도입: 일상의 장면 하나로 시작 (질문형 훅 1개)
-2. ## 한 줄 정의: 초등학생도 이해할 문장 1개 + 전문 용어 정의 1개
-3. ## 비유로 이해하기: 친숙한 사물에 빗댄 비유 1개와 비유의 한계 한 줄
-4. ## 작동 원리 3단계: 1단계 / 2단계 / 3단계 (각 2문장)
-5. ## 우리 생활에서 만나는 순간: 실제 제품·서비스 예시 2~3개
-6. ## 장점과 한계: 아래 표 형식으로 3~4행
-   | 구분 | 장점 | 한계 |
-7. ## 전문가가 보는 전망: 업계 흐름과 향후 3년 관점 (근거 있는 방향성만)
-8. ## 마무리 체크포인트: 핵심 3줄 요약 + 다음 글 예고 한 줄
+[작성 지시 - 출력하지 마세요]
+- 아래 [출력 본문 뼈대]의 제목과 형식만 그대로 사용하세요.
+- 이미지 태그는 본문에 정확히 2개만 넣으세요. 기술의 실제 시각 대상을 영문으로 쓰세요. 예: [IMG: HBM memory chip stacked layers]
+- TAGS는 기술명과 검색 가능한 용어 위주로 한국어 5개, 영어 5개를 쓰세요.
 
-[IMG 태그 규칙] 기술의 실제 시각 대상을 영문으로 쓰세요. 예: [IMG: HBM memory chip stacked layers]
-[TAGS 규칙] 기술명과 검색 가능한 용어 위주로 한국어 5개, 영어 5개를 쓰세요.
+[출력 본문 뼈대]
+(질문형 훅 문단 1개: 일상의 장면으로 시작)
+
+## 한 줄 정의
+(초등학생도 이해할 문장 1개 + 전문 용어 정의 1개)
+
+## 비유로 이해하기
+(친숙한 사물에 빗댄 비유 1개와 비유의 한계 한 줄)
+
+## 작동 원리 3단계
+**1단계.** 2문장
+**2단계.** 2문장
+**3단계.** 2문장
+
+## 우리 생활에서 만나는 순간
+- 실제 제품·서비스 예시 1
+- 실제 제품·서비스 예시 2
+- 실제 제품·서비스 예시 3
+
+## 장점과 한계
+
+| 구분 | 장점 | 한계 |
+|---|---|---|
+| (항목) | (내용) | (내용) |
+(3~4행)
+
+## 전문가가 보는 전망
+(업계 흐름과 향후 3년 관점, 근거 있는 방향성만 2문단)
+
+## 마무리 체크포인트
+- 핵심 요약 1
+- 핵심 요약 2
+- 핵심 요약 3
+(다음 글 예고 한 줄)
 
 {COMMON_RULES}
 
@@ -464,41 +622,91 @@ Google 검색으로 {TODAY_KO}(2026년 기준) 최근 테크 업계와 과학계
     },
 
     "family_trip": {
-        "name": "3. 7살 딸·5살 아들 아빠의 주말 나들이 정복기",
+        "name": "3. 주말 나들이 가이드: 7살 딸·5살 아들과 함께 가기 좋은 곳",
         "tistory_blog": TISTORY_FAMILY_BLOG_NAME,
         "allow_velog": False,
         "use_search": True,
         "default_tags_ko": ["주말나들이", "아이와가볼만한곳", "가족여행", "남매육아", "주말코스추천"],
         "default_tags_en": ["KoreaFamilyTravel", "KidsActivitiesKorea", "WeekendTripKorea", "FamilyOuting", "TravelWithKids"],
         "prompt": f"""
-당신은 7살 딸과 5살 아들을 키우는 아빠입니다. 아빠의 마음으로, 부모님들이 이 글만 보고 그대로 따라 나서도 문제없도록 실전 정보를 담아 나들이 글을 쓰세요.
+당신은 7살 딸과 5살 아들을 키우는 아빠입니다. 부모님들이 이 글만 보고 주말 나들이를 바로 계획할 수 있도록, 아빠의 마음으로 꼼꼼히 조사해 정리한 실전 가이드를 쓰세요.
 화자 이름은 쓰지 말고 "첫째 딸", "둘째 아들", "저희 남매"로 지칭하세요.
+
+[핵심 원칙 - 반드시 지키세요]
+- 글쓴이가 그 장소를 직접 방문한 것처럼 쓰지 마세요. "다녀왔다", "직접 가보니", "현장에서 보니"처럼 방문 경험을 암시하는 표현을 쓰지 마세요.
+- 대신 "준비하면서 찾아본 내용", "아이들이 좋아할 만한 포인트", "이렇게 동선을 짜면 편합니다"처럼 조사와 추천의 관점으로 쓰세요.
+- 운영시간, 요금, 휴무일, 주차, 편의시설은 검색으로 확인된 정보만 쓰고, "방문 전 공식 홈페이지에서 한 번 더 확인하세요"라는 안내를 자연스럽게 넣으세요.
+- 확인되지 않은 세부 정보는 추측하지 말고 "방문 전 확인이 필요합니다"로 표현하세요.
 
 [오늘의 필수 선정 테마]
 - 반드시 '{TODAY_TRIP_THEME}' 테마에 해당하는 실제 장소를 1곳(많아도 2곳) 선정하세요.
 - 과천국립과학관, 대형 프랜차이즈 아쿠아리움 등 뻔한 곳은 피하세요.
-- 위치, 운영, 주차, 편의시설 정보는 검색으로 확인된 사실만 쓰세요.
 
-[글의 목적과 작성 원칙]
-- 아빠가 직접 다녀온 것처럼 쓰되, 부모가 그대로 따라 할 수 있는 정보를 담으세요.
-- 요금·운영시간·휴무일은 바뀔 수 있으므로 "방문 전 공식 홈페이지에서 한 번 더 확인하세요"라는 안내를 자연스럽게 넣으세요.
-- 아이 컨디션(낮잠, 배고픔, 유모차 이용)을 고려한 현실적인 동선을 쓰세요.
+[작성 지시 - 출력하지 마세요]
+- 아래 [출력 본문 뼈대]의 제목과 형식만 그대로 사용하세요.
+- 이미지 태그는 본문에 정확히 2개만 넣으세요. 형식은 [IMG: 장소 한국어 정식명칭 | 영문 정식명칭]입니다.
+  예: [IMG: 파주 헤이리 예술마을 | Heyri Art Valley]
+  장소 사진 검색에 쓰이므로 간판·공식 명칭을 정확히 쓰세요.
+- TAGS는 실제 장소명과 검색 키워드를 포함하세요.
 
-[본문 구성]
-1. 도입: 아빠의 마음 한 문단 (왜 이곳을 골랐는지, 아이들이 어떤 표정을 지을지 기대하는 마음)
-2. ## 한눈에 보는 나들이 요약: 표 형식 (항목 | 내용)
-   장소, 위치, 추천 나이, 소요 시간, 주차, 예약 여부, 유모차 이용 가능 여부
-3. ## 출발 전 준비물: 현장 기준 목록 (여벌 옷, 물티슈, 모자, 간식, 우비 등)
-4. ## 가는 길: 자가용 기준과 대중교통 기준을 나눠 구체적으로
-5. ## 시간대별 코스: 오전 / 점심 / 오후 순서. 각 단계마다 아이가 좋아할 포인트와 아빠의 한 줄 팁
-6. ## 아빠의 현장 팁: 수유실·화장실 위치, 유모차 대여, 그늘 쉼터, 식사 방법 등 불릿 5개 이상
-7. ## 예상 비용: 항목별 표 (입장료, 체험비, 식비, 주차비 등). 금액은 "약" 또는 "변동 가능"으로 표기
-8. ## 아이들의 반응과 아빠의 솔직 후기: 좋았던 점과 아쉬운 점을 함께 쓰기
-9. ## 이런 가족에게 추천 / 비추천: 목록 2개
-10. ## 한눈에 정리 체크리스트: 출발 전 · 현장 · 귀가 후 3단계
+[출력 본문 뼈대]
+(도입 문단 1개: 이 장소를 고른 이유와 아이들이 좋아할 만한 장면을 떠올리는 아빠의 마음)
 
-[IMG 태그 규칙] 실제 장소명 영문 + Korea 조합으로 쓰세요. 예: [IMG: Paju Heyri Art Valley Korea]
-[TAGS 규칙] 실제 장소명과 검색 키워드를 포함하세요.
+## 한눈에 보는 나들이 요약
+
+| 항목 | 내용 |
+|---|---|
+| 장소 | |
+| 위치 | |
+| 추천 나이 | |
+| 소요 시간 | |
+| 주차 | |
+| 예약 여부 | |
+| 유모차 이용 | |
+
+## 출발 전 준비물
+- 여벌 옷, 물티슈, 모자, 간식, 우비 등 현장 기준 목록
+
+## 가는 길
+**자가용 기준:** 구체적 경로
+**대중교통 기준:** 구체적 경로
+
+## 추천 동선 (시간대별)
+**오전:** 추천 활동 + 아이들이 좋아할 포인트 + 한 줄 팁
+**점심:** 식사 장소 제안 + 한 줄 팁
+**오후:** 추천 활동 + 아이들이 좋아할 포인트 + 한 줄 팁
+
+## 부모를 위한 현장 팁
+- 수유실·화장실 위치
+- 유모차 대여 정보
+- 그늘 쉼터 위치
+- 식사 방법
+- 기타 팁 1개 이상
+
+## 예상 비용
+
+| 항목 | 금액 | 비고 |
+|---|---|---|
+| 입장료 | | |
+| 체험비 | | |
+| 식비 | | |
+| 주차비 | | |
+
+(금액은 "약" 또는 "변동 가능"으로 표기)
+
+## 이런 가족에게 추천 / 비추천
+- 추천: 대상 가족 2가지
+- 비추천: 대상 가족 2가지
+
+## 방문 전 체크포인트
+- 운영시간·휴무일·예약 여부 확인
+- 날씨와 우천 시 대안 확인
+- 아이 컨디션(낮잠, 배고픔) 고려한 시간 배분
+
+## 한눈에 정리 체크리스트
+- 출발 전: 항목 3개 이상
+- 현장: 항목 3개 이상
+- 귀가 후: 항목 2개 이상
 
 {COMMON_RULES}
 
@@ -509,8 +717,28 @@ Google 검색으로 {TODAY_KO}(2026년 기준) 최근 테크 업계와 과학계
 
 
 # ---------------------------------------------------------
-# 5. 파싱 & 원고 생성
+# 5. 후처리 · 파싱 & 원고 생성
 # ---------------------------------------------------------
+UI_NOISE = {"AI 강의 듣기", "클라우드 비교", "기업 솔루션 비교"}
+INSTRUCTION_TAILS = ("지키세요.", "넣으세요.", "작성하세요.", "쓰세요.", "출력하지 마세요.")
+IMG_RE = re.compile(r"$$IMG:\s*(.+?)$$")
+
+
+def sanitize_body(text):
+    """웹에서 섞여 들어온 UI 문구와 작성 지시문을 제거합니다."""
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s in UI_NOISE:
+            continue
+        # 짧은 줄이 지시문 꼬리로 끝나면 제거 (표 행과 일반 본문은 보존)
+        if not s.startswith("|") and len(s) <= 80 and s.endswith(INSTRUCTION_TAILS):
+            continue
+        out.append(re.sub(r"(?<=\S) {2,}(?=\S)", " ", line))
+    cleaned = "\n".join(out)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
 TITLE_RE = re.compile(r"^[#*\s]*TITLE\s*[:：]\s*(.+?)[*\s]*$", re.I)
 TAGS_RE = re.compile(r"^[#*\s]*TAGS\s*[:：]\s*(.+?)[*\s]*$", re.I)
 
@@ -534,7 +762,7 @@ def parse_block(block_text):
         body_lines.append(line)
 
     if not title:
-        log.warning("   ⚠️ TITLE 줄을 찾지 못했습니다. 본문은 유지하고 카테고리명으로 대체합니다.")
+        log.warning("   ⚠️ TITLE 줄을 찾지 못했습니다. 제목은 카테고리명으로 대체합니다.")
         title = ""
 
     return title, "\n".join(body_lines).strip(), tags
@@ -544,7 +772,6 @@ def split_bilingual_raw(raw_text):
     """KO/EN 블록을 다중 방어 로직으로 분리"""
     cleaned = re.sub(r"^[#*\s]*===\s*KO_START\s*===[*\s]*", "", raw_text, flags=re.M | re.I).strip()
 
-    # 1차: EN 구분자 (줄 시작 또는 문서 맨 앞 허용)
     en_split = re.split(
         r"(?:^|\n)[#*\s]*===\s*EN_START\s*===[*\s]*\n?",
         cleaned, maxsplit=1, flags=re.I,
@@ -552,7 +779,6 @@ def split_bilingual_raw(raw_text):
     if len(en_split) == 2:
         return en_split[0].strip(), en_split[1].strip()
 
-    # 2차: 구분자 누락 시 두 번째 TITLE 기준 분리
     title_matches = list(re.finditer(r"^[#*\s]*TITLE\s*[:：]", cleaned, flags=re.M | re.I))
     if len(title_matches) >= 2:
         split_idx = title_matches[1].start()
@@ -561,6 +787,14 @@ def split_bilingual_raw(raw_text):
 
     log.warning("   ⚠️ 영문 블록 분리 실패: 단일 블록으로 처리됩니다.")
     return cleaned, ""
+
+
+def parse_img_keyword(raw):
+    """[IMG: 한국어 | English] 또는 [IMG: English] 형식을 모두 지원"""
+    parts = [p.strip() for p in raw.split("|")]
+    ko = parts[0]
+    en = parts[1] if len(parts) > 1 else parts[0]
+    return ko, en
 
 
 def generate_bilingual_posts(category_key):
@@ -597,6 +831,9 @@ def generate_bilingual_posts(category_key):
     title_ko, md_ko_raw, tags_ko = parse_block(ko_part)
     title_en, md_en_raw, tags_en = parse_block(en_part) if en_part else ("", "", [])
 
+    md_ko_raw = sanitize_body(md_ko_raw)
+    md_en_raw = sanitize_body(md_en_raw) if md_en_raw else ""
+
     if not title_ko:
         title_ko = re.sub(r"^\d+\.\s*", "", cat["name"])
     if md_en_raw and not title_en:
@@ -607,17 +844,20 @@ def generate_bilingual_posts(category_key):
     if not tags_en:
         tags_en = cat["default_tags_en"]
 
-    img_tags_ko = re.findall(r"$$IMG:\s*(.+?)$$", md_ko_raw)
-    img_tags_en = re.findall(r"$$IMG:\s*(.+?)$$", md_en_raw) if md_en_raw else []
-    if img_tags_en and len(img_tags_en) != len(img_tags_ko):
-        log.warning("   ⚠️ KO/EN 이미지 태그 개수 불일치 (KO %d / EN %d)", len(img_tags_ko), len(img_tags_en))
+    img_specs = [parse_img_keyword(k) for k in IMG_RE.findall(md_ko_raw)]
+    img_count_en = len(IMG_RE.findall(md_en_raw)) if md_en_raw else 0
+
+    if len(img_specs) != 2:
+        log.warning("   ⚠️ KO 이미지 태그 개수 이상 (현재 %d / 권장 2)", len(img_specs))
+    if img_count_en and img_count_en != len(img_specs):
+        log.warning("   ⚠️ KO/EN 이미지 태그 개수 불일치 (KO %d / EN %d)", len(img_specs), img_count_en)
 
     resolved_imgs = []
-    for kw in img_tags_ko[:2]:
-        img = get_image(kw.strip())
+    for ko_kw, en_kw in img_specs[:2]:
+        img = get_image(ko_kw, en_kw, category_key)
         if img:
             url, credit = img
-            resolved_imgs.append(f"\n\n![{kw.strip()}]({url})\n\n*Image: {credit}*\n\n")
+            resolved_imgs.append(f"\n\n![{ko_kw}]({url})\n\n*Image: {credit}*\n\n")
         else:
             resolved_imgs.append("")
 
@@ -630,7 +870,7 @@ def generate_bilingual_posts(category_key):
             idx += 1
             return val
 
-        return re.sub(r"$$IMG:\s*(.+?)$$", _rep, md_text)
+        return IMG_RE.sub(_rep, md_text)
 
     md_ko = apply_images(md_ko_raw)
     md_en = apply_images(md_en_raw) if md_en_raw else ""
@@ -1047,7 +1287,6 @@ def main():
 
                 time.sleep(6)
 
-            # 발행이 한 건이라도 성공했을 때만 기발행 이력 저장
             if any_ok and title_ko:
                 record_published(cat_key, title_ko)
 
