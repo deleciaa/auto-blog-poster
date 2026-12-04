@@ -1,16 +1,18 @@
 """
-멀티 플랫폼 & 한/영 듀얼 자동 포스팅 완성본
+멀티 플랫폼 & 한/영 듀얼 자동 포스팅 최종본
 
 1. [it_news]     🌐 [오늘의 Tech Top 10] 전 세계 IT·테크 핵심 뉴스 + 실무 분석
 2. [it_easy]     🌐 [테크 상식] 최신 테크 키워드를 쉽게 풀어쓴 해설
-3. [family_trip] [주말 나들이] 아빠가 조사해 정리한 실전 나들이 가이드
+3. [family_trip] [주말 나들이] 주말 나들이 실전 가이드
 
 - Gemini 1회 호출로 한국어(KO) + 영어(EN) 동시 생성
 - 429/503 시 지수 백오프 후 대체 모델 자동 전환
-- 원고 후처리: UI 문구·작성 지시문 제거, 이미지 태그 개수 검증
-- 이미지
-  · it_news / it_easy: Wikimedia → Pexels → Pixabay → Unsplash → (선택) DuckDuckGo → AI 생성
-  · family_trip: 수동 매핑 → 한국관광공사 TourAPI → Wikimedia(장소명 일치) → AI 일러스트(캡션 명시)
+- 원고 후처리: UI 문구·작성 지시문 제거, IMG 태그 정규화 및 잔여 태그 제거
+- 이미지 (라이선스 확인된 소스만 사용)
+  · it_news / it_easy: Wikimedia(CC) → Pexels → Pixabay → Unsplash → AI 생성
+  · family_trip: place_images.json 수동 등록 → 한국관광공사 TourAPI → Wikimedia(CC, 장소명 일치) → AI 일러스트(캡션 명시)
+- 네이버 검색 API: 지역 검색으로 장소 정보 확인에만 사용 (이미지 미사용)
+- 이미지는 <img> 태그로 삽입하여 URL 특수문자 문제를 방지
 - 티스토리(TinyMCE 직접 주입), WordPress, Velog 발행
 - 발행 성공 시에만 기발행 이력 저장 (dry-run은 이력 미저장)
 - 텔레그램 리포트 (줄 단위 분할로 HTML 태그 보호)
@@ -71,13 +73,17 @@ env = os.environ.get
 GEMINI_API_KEY = env("GEMINI_API_KEY")
 GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
 
-# 이미지 설정 (none | real | real_web)
+# 이미지 설정 (none | real)
 IMAGE_SOURCE = (env("IMAGE_SOURCE", "real") or "real").lower()
 UNSPLASH_ACCESS_KEY = env("UNSPLASH_ACCESS_KEY")
 PEXELS_API_KEY = env("PEXELS_API_KEY")
 PIXABAY_API_KEY = env("PIXABAY_API_KEY")
 TOUR_API_KEY = env("TOUR_API_KEY")
 PLACE_IMAGE_MAP_PATH = "place_images.json"
+
+# 네이버 검색 API (지역 검색 전용)
+NAVER_CLIENT_ID = env("NAVER_CLIENT_ID")
+NAVER_CLIENT_SECRET = env("NAVER_CLIENT_SECRET")
 
 # 티스토리 설정
 TISTORY_IT_BLOG_NAME = env("TISTORY_IT_BLOG_NAME") or "aaroneom"
@@ -147,7 +153,7 @@ def strip_non_bmp(text):
 
 
 # ---------------------------------------------------------
-# 2. 이미지 수집
+# 2. 이미지 수집 (라이선스 확인된 소스만 사용)
 # ---------------------------------------------------------
 _used_images = set()
 
@@ -282,23 +288,6 @@ def _search_unsplash(q):
     return None
 
 
-def _search_duckduckgo(q):
-    if not DDGS:
-        return None
-    try:
-        search_query = q if len(q.split()) > 1 else f"Korea {q}"
-        log.info("   🔍 DuckDuckGo 사진 검색: '%s'", search_query)
-        with DDGS() as ddgs:
-            for r in list(ddgs.images(search_query, max_results=8)):
-                url = r.get("image")
-                if url and url not in _used_images and _is_image_reachable(url):
-                    _used_images.add(url)
-                    return url, f"Web Photo via DuckDuckGo ({q})"
-    except Exception as e:
-        log.warning("   ⚠️ DuckDuckGo 검색 실패: %s", e)
-    return None
-
-
 def _norm(s):
     return re.sub(r"\s+", "", s or "").lower()
 
@@ -349,10 +338,40 @@ def _search_tourapi(ko_name):
                     url = img.get("originimgurl")
                     if url and url not in _used_images:
                         _used_images.add(url)
-                        return url, "한국관광공사 TourAPI 제공 사진"
+                        return url, "한국관광공사 TourAPI 제공 사진 (공공누리 이용조건 확인 필요)"
     except Exception as e:
         log.warning("   ⚠️ TourAPI 검색 실패: %s", e)
     return None
+
+
+def naver_local_search(keyword):
+    """네이버 지역 검색: 장소의 정식 명칭과 주소를 확인합니다. 사진은 사용하지 않습니다."""
+    if not (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET):
+        return None
+    try:
+        r = requests.get(
+            "https://openapi.naver.com/v1/search/local.json",
+            headers={
+                "X-Naver-Client-Id": NAVER_CLIENT_ID,
+                "X-Naver-Client-Secret": NAVER_CLIENT_SECRET,
+            },
+            params={"query": keyword, "display": 5, "sort": "random"},
+            timeout=10,
+        )
+        r.raise_for_status()
+        items = r.json().get("items", [])
+        if not items:
+            return None
+        item = items[0]
+        return {
+            "title": re.sub(r"<[^>]+>", "", item.get("title", "")),
+            "address": item.get("roadAddress") or item.get("address", ""),
+            "telephone": item.get("telephone", ""),
+            "link": item.get("link", ""),
+        }
+    except Exception as e:
+        log.warning("   ⚠️ 네이버 지역 검색 실패: %s", e)
+        return None
 
 
 def _load_manual_places():
@@ -368,11 +387,11 @@ def _load_manual_places():
 
 
 def _get_trip_image(ko_kw, en_kw):
-    """나들이 글 전용: 실제 장소 사진 → 실패 시 AI 일러스트(캡션에 명시)"""
+    """나들이 글 전용: 수동 등록 → TourAPI → Wikimedia(CC) → AI 일러스트(캡션 명시)"""
     manual = _load_manual_places()
     for key in (ko_kw, en_kw):
         if manual.get(key):
-            return manual[key], "공식 제공 사진"
+            return manual[key], "직접 등록한 사진 (출처 확인 필요)"
 
     res = _search_tourapi(ko_kw)
     if res:
@@ -398,12 +417,8 @@ def get_image(ko_kw, en_kw, category_key):
     if category_key == "family_trip":
         return _get_trip_image(ko_kw, en_kw)
 
-    # IT 카테고리: 실사진 우선 → AI 생성 폴백
-    fetchers = [_search_wikimedia, _search_pexels, _search_pixabay, _search_unsplash]
-    if IMAGE_SOURCE == "real_web":
-        fetchers.append(_search_duckduckgo)
-
-    for fn in fetchers:
+    # IT 카테고리: 라이선스 확인된 실사진 우선 → AI 생성 폴백
+    for fn in (_search_wikimedia, _search_pexels, _search_pixabay, _search_unsplash):
         try:
             res = fn(en_kw)
             if res:
@@ -475,6 +490,7 @@ COMMON_RULES = """
 - 영문본(EN)은 번역이 아니라 영어권 독자를 위해 처음부터 다시 쓴 글이어야 합니다.
 - AI 번역투 금지. 문장은 짧고 명확하게, 한 문단은 3~4문장 이내로 쓰세요.
 - 본문 중간에 [IMG: ...] 태그를 정확히 2개 넣고, 태그 위치는 해당 소제목 내용과 맞추세요.
+- [IMG: ...] 태그는 표 안에 넣지 말고, 문단 사이에 단독 줄로 쓰세요.
 - 작성 지시문(예: '~을 지키세요', '~표를 넣으세요')을 본문에 절대 출력하지 마세요. 본문에는 완성된 글만 남기세요.
 """
 
@@ -721,7 +737,14 @@ Google 검색으로 {TODAY_KO}(2026년 기준) 최근 테크 업계와 과학계
 # ---------------------------------------------------------
 UI_NOISE = {"AI 강의 듣기", "클라우드 비교", "기업 솔루션 비교"}
 INSTRUCTION_TAILS = ("지키세요.", "넣으세요.", "작성하세요.", "쓰세요.", "출력하지 마세요.")
-IMG_RE = re.compile(r"$$IMG:\s*(.+?)$$")
+
+# 이미지 태그: [IMG: ...], ［IMG：...］, **[IMG: ...]** 등 변형을 모두 인식
+IMG_TAG_RE = re.compile(
+    r"[*_`]*\s*[$$［【]\s*IMG\s*[:：]\s*([^$$\［\］【】]+?)\s*[\]\］】]\s*[*_`]*",
+    re.I,
+)
+# 치환 후에도 남은 태그 잔여물 제거용
+IMG_LEFTOVER_RE = re.compile(r"[$$［【]\s*IMG[^$$\］】]*[\]\］】]?", re.I)
 
 
 def sanitize_body(text):
@@ -797,6 +820,31 @@ def parse_img_keyword(raw):
     return ko, en
 
 
+def build_figure(url, alt, credit):
+    """마크다운 대신 <img> 태그를 직접 사용해 URL 특수문자 문제를 피합니다."""
+    src = html.escape(url, quote=True)
+    alt_e = html.escape(alt, quote=True)
+    credit_e = html.escape(credit)
+    return (
+        f'\n\n<p><img src="{src}" alt="{alt_e}"></p>\n'
+        f'<p><em>출처: {credit_e}</em></p>\n\n'
+    )
+
+
+def finalize_images(md_text, figures):
+    """본문의 IMG 태그를 figures 순서대로 치환하고, 남은 태그는 모두 제거합니다."""
+    idx = 0
+
+    def _rep(_m):
+        nonlocal idx
+        val = figures[idx] if idx < len(figures) else ""
+        idx += 1
+        return val
+
+    out = IMG_TAG_RE.sub(_rep, md_text)
+    return IMG_LEFTOVER_RE.sub("", out)
+
+
 def generate_bilingual_posts(category_key):
     cat = POST_CATEGORIES[category_key]
     history = load_posted_history()
@@ -844,36 +892,35 @@ def generate_bilingual_posts(category_key):
     if not tags_en:
         tags_en = cat["default_tags_en"]
 
-    img_specs = [parse_img_keyword(k) for k in IMG_RE.findall(md_ko_raw)]
-    img_count_en = len(IMG_RE.findall(md_en_raw)) if md_en_raw else 0
-
+    img_specs = [parse_img_keyword(k) for k in IMG_TAG_RE.findall(md_ko_raw)]
     if len(img_specs) != 2:
         log.warning("   ⚠️ KO 이미지 태그 개수 이상 (현재 %d / 권장 2)", len(img_specs))
-    if img_count_en and img_count_en != len(img_specs):
-        log.warning("   ⚠️ KO/EN 이미지 태그 개수 불일치 (KO %d / EN %d)", len(img_specs), img_count_en)
 
-    resolved_imgs = []
+    # 나들이 글: 네이버 지역 검색으로 장소 실재 여부 확인 (사진 미사용)
+    if category_key == "family_trip" and img_specs:
+        place_info = naver_local_search(img_specs[0][0])
+        if place_info:
+            log.info("   📍 네이버 지역 검색 확인: %s / %s", place_info["title"], place_info["address"])
+        else:
+            log.warning("   ⚠️ 네이버 지역 검색에서 장소를 찾지 못했습니다: %s", img_specs[0][0])
+
+    figures = []
     for ko_kw, en_kw in img_specs[:2]:
         img = get_image(ko_kw, en_kw, category_key)
         if img:
             url, credit = img
-            resolved_imgs.append(f"\n\n![{ko_kw}]({url})\n\n*Image: {credit}*\n\n")
+            log.info("   🖼️ 이미지 확정: %s -> %s", ko_kw, url[:120])
+            figures.append(build_figure(url, ko_kw, credit))
         else:
-            resolved_imgs.append("")
+            log.warning("   ⚠️ 이미지 없음 (태그 제거): %s", ko_kw)
+            figures.append("")
 
-    def apply_images(md_text):
-        idx = 0
+    md_ko = finalize_images(md_ko_raw, figures)
+    md_en = finalize_images(md_en_raw, figures) if md_en_raw else ""
 
-        def _rep(_m):
-            nonlocal idx
-            val = resolved_imgs[idx] if idx < len(resolved_imgs) else ""
-            idx += 1
-            return val
+    if re.search(r"\[\s*IMG", md_ko, re.I):
+        log.warning("   ⚠️ KO 본문에 IMG 태그가 남아 있습니다. 로그를 확인하세요.")
 
-        return IMG_RE.sub(_rep, md_text)
-
-    md_ko = apply_images(md_ko_raw)
-    md_en = apply_images(md_en_raw) if md_en_raw else ""
     return title_ko, md_ko, tags_ko, title_en, md_en, tags_en
 
 
