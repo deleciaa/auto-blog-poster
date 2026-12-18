@@ -13,7 +13,7 @@
   · family_trip: place_images.json 수동 등록 → 한국관광공사 TourAPI → Wikimedia(CC, 장소명 일치) → AI 일러스트(캡션 명시)
 - 네이버 검색 API: 지역 검색으로 장소 정보 확인에만 사용 (이미지 미사용)
 - 이미지는 <img> 태그로 삽입하여 URL 특수문자 문제를 방지
-- 티스토리(TinyMCE 직접 주입), WordPress, Velog 발행
+- 티스토리(TinyMCE 직접 주입 + 타임아웃 시 ChromeDriver 자동 재시작), WordPress, Velog(errors 상세 로깅) 발행
 - 발행 성공 시에만 기발행 이력 저장 (dry-run은 이력 미저장)
 - 텔레그램 리포트 (줄 단위 분할로 HTML 태그 보호)
 """
@@ -299,7 +299,6 @@ def _search_tourapi(ko_name):
     base = "https://apis.data.go.kr/B551011/KorService2"
     common = {"serviceKey": TOUR_API_KEY, "MobileOS": "ETC", "MobileApp": "AutoPost", "_type": "json"}
 
-    # 전체 명칭 → 공백 기준 토큰(긴 것 우선) 순으로 검색
     tokens = sorted([t for t in ko_name.split() if len(t) >= 2], key=len, reverse=True)
     candidates = [ko_name] + [t for t in tokens if t != ko_name]
 
@@ -319,7 +318,6 @@ def _search_tourapi(ko_name):
                 title = _norm(place.get("title", ""))
                 if not title:
                     continue
-                # 장소명 일치: 어느 한쪽이 다른 쪽을 포함해야 함 (최소 2글자 이상)
                 if len(title) < 2 or not (title in target or target in title):
                     continue
                 cid = place.get("contentid")
@@ -417,7 +415,6 @@ def get_image(ko_kw, en_kw, category_key):
     if category_key == "family_trip":
         return _get_trip_image(ko_kw, en_kw)
 
-    # IT 카테고리: 라이선스 확인된 실사진 우선 → AI 생성 폴백
     for fn in (_search_wikimedia, _search_pexels, _search_pixabay, _search_unsplash):
         try:
             res = fn(en_kw)
@@ -740,11 +737,11 @@ INSTRUCTION_TAILS = ("지키세요.", "넣으세요.", "작성하세요.", "쓰�
 
 # 이미지 태그: [IMG: ...], ［IMG：...］, **[IMG: ...]** 등 변형을 모두 인식
 IMG_TAG_RE = re.compile(
-    r"[*_`]*\s*[$$［【]\s*IMG\s*[:：]\s*([^$$\［\］【】]+?)\s*[\]\］】]\s*[*_`]*",
+    r"[*_`]*\s*[\[［【]\s*IMG\s*[:：]\s*([^\]］】]+?)\s*[\]］】]\s*[*_`]*",
     re.I,
 )
 # 치환 후에도 남은 태그 잔여물 제거용
-IMG_LEFTOVER_RE = re.compile(r"[$$［【]\s*IMG[^$$\］】]*[\]\］】]?", re.I)
+IMG_LEFTOVER_RE = re.compile(r"[\[［【]\s*IMG[^\]］】]*[\]］】]?", re.I)
 
 
 def sanitize_body(text):
@@ -754,7 +751,6 @@ def sanitize_body(text):
         s = line.strip()
         if s in UI_NOISE:
             continue
-        # 짧은 줄이 지시문 꼬리로 끝나면 제거 (표 행과 일반 본문은 보존)
         if not s.startswith("|") and len(s) <= 80 and s.endswith(INSTRUCTION_TAILS):
             continue
         out.append(re.sub(r"(?<=\S) {2,}(?=\S)", " ", line))
@@ -896,7 +892,6 @@ def generate_bilingual_posts(category_key):
     if len(img_specs) != 2:
         log.warning("   ⚠️ KO 이미지 태그 개수 이상 (현재 %d / 권장 2)", len(img_specs))
 
-    # 나들이 글: 네이버 지역 검색으로 장소 실재 여부 확인 (사진 미사용)
     if category_key == "family_trip" and img_specs:
         place_info = naver_local_search(img_specs[0][0])
         if place_info:
@@ -947,13 +942,19 @@ def init_headless_driver():
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
+    options.add_argument("--disable-software-rasterizer")
+    options.add_argument("--disable-extensions")
     options.add_argument("--window-size=1920,1080")
+    options.add_argument("--page-load-strategy=eager")
     options.add_argument(
         "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     )
     options.add_argument("--disable-blink-features=AutomationControlled")
-    return webdriver.Chrome(options=options)
+    driver = webdriver.Chrome(options=options)
+    driver.set_page_load_timeout(45)
+    driver.set_script_timeout(30)
+    return driver
 
 
 def inject_cookies_for_domain(driver, target_url):
@@ -1143,7 +1144,8 @@ def post_to_velog(title, md_body, tags):
     res = requests.post(url, json={"query": query, "variables": variables}, headers=headers, timeout=30).json()
     post = (res.get("data") or {}).get("writePost")
     if not post:
-        raise RuntimeError(f"Velog 발행 실패: {str(res)[:200]}")
+        err_detail = res.get("errors") or res
+        raise RuntimeError(f"Velog 발행 실패: {str(err_detail)[:400]}")
     return f"https://velog.io/@{post['user']['username']}/{post['url_slug']}"
 
 
@@ -1314,10 +1316,27 @@ def main():
                     blog = cat["tistory_blog"]
                     key = f"{cat_key}[{lang_code}]:tistory({blog})"
                     shot = os.path.join(LOG_DIR, f"fail_tistory_{cat_key}_{lang_code}.png")
+
+                    def _on_tistory_fail():
+                        nonlocal driver
+                        err_msg = results[key]["info"]
+                        if "Read timed out" in err_msg or "Timeout" in err_msg:
+                            log.warning("   🔄 브라우저 응답 없음 감지 → ChromeDriver 재시작")
+                            try:
+                                driver.quit()
+                            except Exception:
+                                pass
+                            driver = init_headless_driver()
+                        else:
+                            try:
+                                driver.save_screenshot(shot)
+                            except Exception:
+                                pass
+
                     any_ok |= publish_one(
                         lambda: post_to_tistory(driver, blog, title, html_body, tags),
                         results, key, f"티스토리 ({blog})", lang_code, title,
-                        on_fail=lambda: driver.save_screenshot(shot),
+                        on_fail=_on_tistory_fail,
                     )
 
                 if "wordpress" in targets and WORDPRESS_URL:
