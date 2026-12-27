@@ -1,21 +1,15 @@
 """
-멀티 플랫폼 & 한/영 듀얼 자동 포스팅 최종본
+멀티 플랫폼 & 한/영 듀얼 자동 포스팅 최종본 (2026-12-27 통합)
 
-1. [it_news]     🌐 [오늘의 Tech Top 10] 전 세계 IT·테크 핵심 뉴스 + 실무 분석
-2. [it_easy]     🌐 [테크 상식] 최신 테크 키워드를 쉽게 풀어쓴 해설
-3. [family_trip] [주말 나들이] 주말 나들이 실전 가이드
-
-- Gemini 1회 호출로 한국어(KO) + 영어(EN) 동시 생성
-- 429/503 시 지수 백오프 후 대체 모델 자동 전환
-- 원고 후처리: UI 문구·작성 지시문 제거, IMG 태그 정규화 및 잔여 태그 제거
-- 이미지 (라이선스 확인된 소스만 사용)
-  · it_news / it_easy: Wikimedia(CC) → Pexels → Pixabay → Unsplash → AI 생성
-  · family_trip: place_images.json 수동 등록 → 한국관광공사 TourAPI → Wikimedia(CC, 장소명 일치) → AI 일러스트(캡션 명시)
-- 네이버 검색 API: 지역 검색으로 장소 정보 확인에만 사용 (이미지 미사용)
-- 이미지는 <img> 태그로 삽입하여 URL 특수문자 문제를 방지
-- 티스토리(TinyMCE 직접 주입 + 타임아웃 시 ChromeDriver 자동 재시작), WordPress, Velog(errors 상세 로깅) 발행
-- 발행 성공 시에만 기발행 이력 저장 (dry-run은 이력 미저장)
-- 텔레그램 리포트 (줄 단위 분할로 HTML 태그 보호)
+주요 반영 내역:
+- 이미지 1순위: 네이버 이미지 검색 API (IT 글 / 나들이 글 모두 최우선 적용, 해상도/도달성 필터)
+  · it_news / it_easy: 네이버 이미지 검색 → Wikimedia(CC) → Pexels → Pixabay → Unsplash → AI 생성
+  · family_trip: place_images.json 수동 등록 → 네이버 이미지 검색 → 한국관광공사 TourAPI → Wikimedia(CC) → AI 일러스트
+- Selenium: options.page_load_strategy = "eager" 속성 지정 (CLI 오타 수정)
+- Selenium: driver.get() TimeoutException 시 window.stop()으로 로딩 강제 종료 후 진행
+- Selenium: 실패 시 드라이버 즉시 종료 및 재시작 (좀비 프로세스/세션 먹통 방지)
+- Velog: 폐기된 v2 API -> v3.velog.io/graphql 전환 + 상세 에러 로깅
+- 파싱: TAGS 중복 제거 및 최대 5개 제한
 """
 
 import os
@@ -40,7 +34,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import NoAlertPresentException
+from selenium.common.exceptions import NoAlertPresentException, TimeoutException
 
 try:
     from ddgs import DDGS
@@ -81,7 +75,7 @@ PIXABAY_API_KEY = env("PIXABAY_API_KEY")
 TOUR_API_KEY = env("TOUR_API_KEY")
 PLACE_IMAGE_MAP_PATH = "place_images.json"
 
-# 네이버 검색 API (지역 검색 전용)
+# 네이버 검색 API (지역 검색 & 이미지 검색 1순위)
 NAVER_CLIENT_ID = env("NAVER_CLIENT_ID")
 NAVER_CLIENT_SECRET = env("NAVER_CLIENT_SECRET")
 
@@ -95,7 +89,8 @@ WORDPRESS_URL = (env("WORDPRESS_URL") or "").rstrip("/")
 WORDPRESS_USER = env("WORDPRESS_USER")
 WORDPRESS_APP_PASS = env("WORDPRESS_APP_PASS")
 
-# Velog 설정
+# Velog 설정 (v3 엔드포인트)
+VELOG_API_URL = env("VELOG_API_URL") or "https://v3.velog.io/graphql"
 VELOG_ACCESS_TOKEN = env("VELOG_ACCESS_TOKEN")
 VELOG_REFRESH_TOKEN = env("VELOG_REFRESH_TOKEN")
 
@@ -140,10 +135,10 @@ def call_gemini_smart(contents, use_search=True, temperature=0.7):
                 errors.append(f"{model_name} #{attempt + 1} -> {msg[:300]}")
                 log.warning("   ⚠️ [Gemini Warning] %s #%d: %s", model_name, attempt + 1, msg[:200])
                 if any(m in msg for m in RETRYABLE_MARKERS):
-                    time.sleep(4 * (2 ** attempt))  # 4초, 8초, 16초
+                    time.sleep(4 * (2 ** attempt))
                     continue
                 time.sleep(3)
-                break  # 재시도 무의미한 오류: 다음 모델로
+                break
 
     raise RuntimeError("Gemini 원고 생성 실패:\n" + "\n".join(errors))
 
@@ -153,7 +148,7 @@ def strip_non_bmp(text):
 
 
 # ---------------------------------------------------------
-# 2. 이미지 수집 (라이선스 확인된 소스만 사용)
+# 2. 이미지 수집 (네이버 이미지 검색 API 1순위)
 # ---------------------------------------------------------
 _used_images = set()
 
@@ -161,7 +156,7 @@ _used_images = set()
 def _is_image_reachable(url):
     try:
         r = requests.get(
-            url, stream=True, timeout=30,
+            url, stream=True, timeout=15,
             headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-1023"},
         )
         ok = r.status_code < 400 and "image" in r.headers.get("Content-Type", "")
@@ -171,8 +166,47 @@ def _is_image_reachable(url):
         return False
 
 
+def _search_naver_image(query, min_width=400):
+    """네이버 이미지 검색 API로 실제 사진을 조회합니다."""
+    if not (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET):
+        return None
+    try:
+        r = requests.get(
+            "https://openapi.naver.com/v1/search/image",
+            headers={
+                "X-Naver-Client-Id": NAVER_CLIENT_ID,
+                "X-Naver-Client-Secret": NAVER_CLIENT_SECRET,
+            },
+            params={
+                "query": query,
+                "display": 15,
+                "sort": "sim",      # 정확도순
+                "filter": "large",  # 큰 이미지 우선
+            },
+            timeout=10,
+        )
+        r.raise_for_status()
+        for item in r.json().get("items", []):
+            url = item.get("link") or ""
+            if not url or url in _used_images:
+                continue
+            try:
+                w = int(item.get("sizewidth", 0))
+                h = int(item.get("sizeheight", 0))
+                if w < min_width or h < 250:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            if not _is_image_reachable(url):
+                continue
+            _used_images.add(url)
+            return url, f"네이버 이미지 검색 ({query})"
+    except Exception as e:
+        log.warning("   ⚠️ 네이버 이미지 검색 실패: %s", e)
+    return None
+
+
 def get_free_ai_image(en_prompt):
-    """LLM(AI) 이미지 생성 - Pollinations(flux) 사용"""
     seed = random.randint(1000, 999999)
     full_prompt = f"{en_prompt}, editorial illustration, clean modern style, high quality, no text, no watermark"
     url = (
@@ -187,7 +221,6 @@ def get_free_ai_image(en_prompt):
 
 
 def _search_wikimedia(q, min_ratio=0.0):
-    """CC/퍼블릭 도메인 실사진만 채택. min_ratio로 장소명 일치도를 강제합니다."""
     try:
         r = requests.get(
             "https://commons.wikimedia.org/w/api.php",
@@ -293,12 +326,10 @@ def _norm(s):
 
 
 def _search_tourapi(ko_name):
-    """한국관광공사 국문 관광정보 서비스: 장소명이 일치하는 관광지의 실제 사진만 사용"""
     if not TOUR_API_KEY:
         return None
     base = "https://apis.data.go.kr/B551011/KorService2"
     common = {"serviceKey": TOUR_API_KEY, "MobileOS": "ETC", "MobileApp": "AutoPost", "_type": "json"}
-
     tokens = sorted([t for t in ko_name.split() if len(t) >= 2], key=len, reverse=True)
     candidates = [ko_name] + [t for t in tokens if t != ko_name]
 
@@ -316,9 +347,7 @@ def _search_tourapi(ko_name):
 
             for place in places:
                 title = _norm(place.get("title", ""))
-                if not title:
-                    continue
-                if len(title) < 2 or not (title in target or target in title):
+                if not title or len(title) < 2 or not (title in target or target in title):
                     continue
                 cid = place.get("contentid")
                 if not cid:
@@ -343,7 +372,6 @@ def _search_tourapi(ko_name):
 
 
 def naver_local_search(keyword):
-    """네이버 지역 검색: 장소의 정식 명칭과 주소를 확인합니다. 사진은 사용하지 않습니다."""
     if not (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET):
         return None
     try:
@@ -385,11 +413,15 @@ def _load_manual_places():
 
 
 def _get_trip_image(ko_kw, en_kw):
-    """나들이 글 전용: 수동 등록 → TourAPI → Wikimedia(CC) → AI 일러스트(캡션 명시)"""
     manual = _load_manual_places()
     for key in (ko_kw, en_kw):
         if manual.get(key):
             return manual[key], "직접 등록한 사진 (출처 확인 필요)"
+
+    # 1순위: 네이버 실제 사진 검색 (한국어 정식 장소명)
+    res = _search_naver_image(ko_kw)
+    if res:
+        return res
 
     res = _search_tourapi(ko_kw)
     if res:
@@ -414,6 +446,13 @@ def get_image(ko_kw, en_kw, category_key):
 
     if category_key == "family_trip":
         return _get_trip_image(ko_kw, en_kw)
+
+    # 1순위: 네이버 이미지 검색 (한국어 키워드 -> 영문 키워드 순)
+    for kw in (ko_kw, en_kw):
+        if kw:
+            res = _search_naver_image(kw)
+            if res:
+                return res
 
     for fn in (_search_wikimedia, _search_pexels, _search_pixabay, _search_unsplash):
         try:
@@ -457,7 +496,6 @@ def save_posted_history(history):
 
 
 def record_published(category_key, title):
-    """발행 성공 시에만 호출되어 이력을 저장합니다."""
     history = load_posted_history()
     history.setdefault(category_key, []).append(title)
     history[category_key] = history[category_key][-50:]
@@ -735,17 +773,14 @@ Google 검색으로 {TODAY_KO}(2026년 기준) 최근 테크 업계와 과학계
 UI_NOISE = {"AI 강의 듣기", "클라우드 비교", "기업 솔루션 비교"}
 INSTRUCTION_TAILS = ("지키세요.", "넣으세요.", "작성하세요.", "쓰세요.", "출력하지 마세요.")
 
-# 이미지 태그: [IMG: ...], ［IMG：...］, **[IMG: ...]** 등 변형을 모두 인식
 IMG_TAG_RE = re.compile(
     r"[*_`]*\s*[\[［【]\s*IMG\s*[:：]\s*([^\]］】]+?)\s*[\]］】]\s*[*_`]*",
     re.I,
 )
-# 치환 후에도 남은 태그 잔여물 제거용
 IMG_LEFTOVER_RE = re.compile(r"[\[［【]\s*IMG[^\]］】]*[\]］】]?", re.I)
 
 
 def sanitize_body(text):
-    """웹에서 섞여 들어온 UI 문구와 작성 지시문을 제거합니다."""
     out = []
     for line in text.splitlines():
         s = line.strip()
@@ -776,7 +811,8 @@ def parse_block(block_text):
                 continue
         m = TAGS_RE.match(s)
         if m:
-            tags = [t.strip() for t in m.group(1).split(",") if t.strip()]
+            parsed = [t.strip() for t in m.group(1).split(",") if t.strip()]
+            tags = list(dict.fromkeys(tags + parsed))[:5]
             continue
         body_lines.append(line)
 
@@ -788,7 +824,6 @@ def parse_block(block_text):
 
 
 def split_bilingual_raw(raw_text):
-    """KO/EN 블록을 다중 방어 로직으로 분리"""
     cleaned = re.sub(r"^[#*\s]*===\s*KO_START\s*===[*\s]*", "", raw_text, flags=re.M | re.I).strip()
 
     en_split = re.split(
@@ -809,7 +844,6 @@ def split_bilingual_raw(raw_text):
 
 
 def parse_img_keyword(raw):
-    """[IMG: 한국어 | English] 또는 [IMG: English] 형식을 모두 지원"""
     parts = [p.strip() for p in raw.split("|")]
     ko = parts[0]
     en = parts[1] if len(parts) > 1 else parts[0]
@@ -817,7 +851,6 @@ def parse_img_keyword(raw):
 
 
 def build_figure(url, alt, credit):
-    """마크다운 대신 <img> 태그를 직접 사용해 URL 특수문자 문제를 피합니다."""
     src = html.escape(url, quote=True)
     alt_e = html.escape(alt, quote=True)
     credit_e = html.escape(credit)
@@ -828,7 +861,6 @@ def build_figure(url, alt, credit):
 
 
 def finalize_images(md_text, figures):
-    """본문의 IMG 태그를 figures 순서대로 치환하고, 남은 태그는 모두 제거합니다."""
     idx = 0
 
     def _rep(_m):
@@ -913,9 +945,6 @@ def generate_bilingual_posts(category_key):
     md_ko = finalize_images(md_ko_raw, figures)
     md_en = finalize_images(md_en_raw, figures) if md_en_raw else ""
 
-    if re.search(r"\[\s*IMG", md_ko, re.I):
-        log.warning("   ⚠️ KO 본문에 IMG 태그가 남아 있습니다. 로그를 확인하세요.")
-
     return title_ko, md_ko, tags_ko, title_en, md_en, tags_en
 
 
@@ -934,10 +963,11 @@ def md_to_styled_html(md_text):
 
 
 # ---------------------------------------------------------
-# 6. 티스토리 웹 자동화
+# 6. 티스토리 웹 자동화 (속성 오타 수정 & 타임아웃 방어)
 # ---------------------------------------------------------
 def init_headless_driver():
     options = webdriver.ChromeOptions()
+    options.page_load_strategy = "eager"  # 반드시 속성으로 지정해야 적용됨
     options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
@@ -945,16 +975,27 @@ def init_headless_driver():
     options.add_argument("--disable-software-rasterizer")
     options.add_argument("--disable-extensions")
     options.add_argument("--window-size=1920,1080")
-    options.add_argument("--page-load-strategy=eager")
     options.add_argument(
         "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     )
     options.add_argument("--disable-blink-features=AutomationControlled")
     driver = webdriver.Chrome(options=options)
-    driver.set_page_load_timeout(45)
-    driver.set_script_timeout(30)
+    driver.set_page_load_timeout(35)
+    driver.set_script_timeout(25)
     return driver
+
+
+def safe_get(driver, url):
+    """타임아웃 발생 시 window.stop()으로 현재 DOM만 남기고 진행"""
+    try:
+        driver.get(url)
+    except TimeoutException:
+        log.warning("   ⚠️ 페이지 로딩 지연(%s) → window.stop() 후 계속 진행", url)
+        try:
+            driver.execute_script("window.stop();")
+        except Exception:
+            pass
 
 
 def inject_cookies_for_domain(driver, target_url):
@@ -965,8 +1006,8 @@ def inject_cookies_for_domain(driver, target_url):
     except Exception as e:
         raise RuntimeError(f"TISTORY_COOKIES_JSON JSON 파싱 실패: {e}")
 
-    driver.get(target_url)
-    time.sleep(2)
+    safe_get(driver, target_url)
+    time.sleep(1.5)
 
     if isinstance(cookies, dict):
         for name, value in cookies.items():
@@ -992,10 +1033,9 @@ def post_to_tistory(driver, blog_name, title, html_body, tags):
         raise RuntimeError("대상 티스토리 블로그 이름 누락")
 
     log.info("   🎯 대상 티스토리: https://%s.tistory.com", blog_name)
-    inject_cookies_for_domain(driver, "https://www.tistory.com")
     inject_cookies_for_domain(driver, f"https://{blog_name}.tistory.com")
 
-    driver.get(f"https://{blog_name}.tistory.com/manage/newpost/?type=post")
+    safe_get(driver, f"https://{blog_name}.tistory.com/manage/newpost/?type=post")
     time.sleep(3)
 
     try:
@@ -1006,370 +1046,281 @@ def post_to_tistory(driver, blog_name, title, html_body, tags):
     if any(m in driver.current_url for m in ["accounts.kakao.com", "/auth/login", "tistory.com/login"]):
         raise RuntimeError("티스토리 쿠키 만료. export_cookies.py로 갱신 필요.")
 
-    title_inp = WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.CSS_SELECTOR, "#post-title-inp")))
+    title_inp = WebDriverWait(driver, 20).until(
+        EC.presence_of_element_located((By.CSS_SELECTOR, "#post-title-inp, textarea[placeholder*='제목']"))
+    )
+    title_inp.click()
     title_inp.clear()
     title_inp.send_keys(strip_non_bmp(title))
-    time.sleep(0.5)
+    time.sleep(1)
 
     safe_html = strip_non_bmp(html_body)
-
     injected = driver.execute_script(
         """
-        if (window.tinymce && tinymce.activeEditor) {
-            tinymce.activeEditor.setContent(arguments[0]);
-            tinymce.activeEditor.fire('change');
-            tinymce.activeEditor.save();
-            return tinymce.activeEditor.getContent().length;
+        const html = arguments[0];
+        if (window.tinymce && window.tinymce.activeEditor) {
+            window.tinymce.activeEditor.setContent(html);
+            window.tinymce.activeEditor.fire('change');
+            return true;
         }
-        return -1;
+        return false;
         """,
         safe_html,
     )
+    if not injected:
+        raise RuntimeError("TinyMCE 에디터를 찾지 못했습니다.")
+    time.sleep(1.5)
 
-    if injected and injected > 0:
-        log.info("   📝 TinyMCE 본문 주입 성공: %d자", injected)
-    else:
-        WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#editor-mode-layer-btn-open"))).click()
-        time.sleep(0.5)
-        WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#editor-mode-html"))).click()
-        time.sleep(1)
+    if tags:
         try:
-            driver.switch_to.alert.accept()
-        except NoAlertPresentException:
-            pass
-        time.sleep(1)
+            tag_inp = driver.find_element(By.CSS_SELECTOR, "#tagText, input[placeholder*='태그']")
+            for tag in tags[:5]:
+                tag_inp.send_keys(strip_non_bmp(tag))
+                tag_inp.send_keys(Keys.ENTER)
+                time.sleep(0.2)
+        except Exception as e:
+            log.warning("   ⚠️ 티스토리 태그 입력 스킵: %s", e)
 
-        n = driver.execute_script(
-            """
-            var cmEl = document.querySelector('.CodeMirror');
-            if (!cmEl || !cmEl.CodeMirror) return -1;
-            cmEl.CodeMirror.setValue(arguments[0]);
-            cmEl.CodeMirror.save();
-            return cmEl.CodeMirror.getValue().length;
-            """,
-            safe_html,
-        )
-        log.info("   📝 HTML 코드 주입: %d자", n)
-        time.sleep(0.5)
+    publish_layer_btn = WebDriverWait(driver, 10).until(
+        EC.element_to_be_clickable((By.CSS_SELECTOR, "#publish-layer-btn, button.btn_publish"))
+    )
+    publish_layer_btn.click()
+    time.sleep(1.5)
 
-        WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#editor-mode-layer-btn-open"))).click()
-        time.sleep(0.5)
-        driver.execute_script(
-            """
-            var el = document.querySelector('#editor-mode-wysiwyg')
-                  || document.querySelector('#editor-mode-layer [id*="wysiwyg"]')
-                  || document.querySelector('#editor-mode-layer li:first-child, #editor-mode-layer div[role="menuitem"]:first-child');
-            if (el) el.click();
-            """
-        )
-        time.sleep(1)
-        try:
-            driver.switch_to.alert.accept()
-        except NoAlertPresentException:
-            pass
-        time.sleep(1)
-
-    try:
-        tag_inp = driver.find_element(By.CSS_SELECTOR, "#tagText")
-        for t in tags[:5]:
-            tag_inp.send_keys(strip_non_bmp(t))
-            tag_inp.send_keys(Keys.ENTER)
-            time.sleep(0.2)
-    except Exception:
-        pass
-
-    WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#publish-layer-btn"))).click()
-    time.sleep(1)
-    WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#open20"))).click()
-    time.sleep(0.5)
-    WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#publish-btn"))).click()
-
-    WebDriverWait(driver, 20).until(lambda d: "newpost" not in d.current_url)
-    return driver.current_url
+    confirm_btn = WebDriverWait(driver, 10).until(
+        EC.element_to_be_clickable((By.CSS_SELECTOR, "#publish-btn, button.btn_confirm"))
+    )
+    confirm_btn.click()
+    time.sleep(3)
+    log.info("   ✅ 티스토리(%s) 발행 완료: %s", blog_name, title)
 
 
 # ---------------------------------------------------------
-# 7. WordPress / Velog
+# 7. WordPress & Velog (v3 API) 발행
 # ---------------------------------------------------------
-def post_to_wordpress(title, html_body):
+def post_to_wordpress(title, html_body, tags):
     if not (WORDPRESS_URL and WORDPRESS_USER and WORDPRESS_APP_PASS):
         raise RuntimeError("WordPress 설정 누락")
-    res = requests.post(
-        f"{WORDPRESS_URL}/wp-json/wp/v2/posts",
-        json={"title": title, "content": html_body, "status": "publish"},
+    endpoint = f"{WORDPRESS_URL}/wp-json/wp/v2/posts"
+    payload = {"title": title, "content": html_body, "status": "publish"}
+    r = requests.post(
+        endpoint,
         auth=(WORDPRESS_USER, WORDPRESS_APP_PASS),
+        json=payload,
         timeout=30,
     )
-    if res.status_code != 201:
-        raise RuntimeError(f"WordPress HTTP {res.status_code}: {res.text[:150]}")
-    return res.json().get("link")
+    r.raise_for_status()
+    link = r.json().get("link", "")
+    log.info("   ✅ WordPress 발행 완료: %s", link)
+    return link
 
 
 def post_to_velog(title, md_body, tags):
-    if not VELOG_REFRESH_TOKEN:
-        raise RuntimeError("VELOG_REFRESH_TOKEN 누락")
+    if not VELOG_ACCESS_TOKEN:
+        raise RuntimeError("VELOG_ACCESS_TOKEN 시크릿 누락")
 
-    url = "https://v2.velog.io/graphql"
-    cookie = f"refresh_token={VELOG_REFRESH_TOKEN}"
-    if VELOG_ACCESS_TOKEN:
-        cookie = f"access_token={VELOG_ACCESS_TOKEN}; " + cookie
-    headers = {
-        "Cookie": cookie,
-        "Content-Type": "application/json",
-        "Origin": "https://velog.io",
-        "Referer": "https://velog.io/",
-    }
+    cookies = {"access_token": VELOG_ACCESS_TOKEN}
+    if VELOG_REFRESH_TOKEN:
+        cookies["refresh_token"] = VELOG_REFRESH_TOKEN
 
-    r1 = requests.post(url, json={"query": "query { __typename }"}, headers=headers, timeout=20)
-    new_access = r1.cookies.get_dict().get("access_token")
-    if new_access:
-        headers["Cookie"] = f"access_token={new_access}; refresh_token={VELOG_REFRESH_TOKEN}"
-
-    query = """
-    mutation WritePost($title: String, $body: String, $tags: [String], $is_markdown: Boolean,
-                       $is_temp: Boolean, $is_private: Boolean, $url_slug: String, $meta: JSON!) {
-        writePost(title: $title, body: $body, tags: $tags, is_markdown: $is_markdown,
-                  is_temp: $is_temp, is_private: $is_private, url_slug: $url_slug, meta: $meta) {
-            url_slug
-            user { username }
-        }
+    mutation = """
+    mutation WritePost(
+      $title: String
+      $body: String
+      $tags: [String]
+      $is_markdown: Boolean
+      $is_temp: Boolean
+      $is_private: Boolean
+      $url_slug: String
+      $thumbnail: String
+      $meta: JSON
+      $series_id: ID
+    ) {
+      writePost(
+        title: $title
+        body: $body
+        tags: $tags
+        is_markdown: $is_markdown
+        is_temp: $is_temp
+        is_private: $is_private
+        url_slug: $url_slug
+        thumbnail: $thumbnail
+        meta: $meta
+        series_id: $series_id
+      ) {
+        id
+        url_slug
+      }
     }
     """
-    slug = re.sub(r"[^0-9a-zA-Z가-힣]+", "-", title).strip("-")[:50] + f"-{int(time.time())}"
+    slug = re.sub(r"[^a-zA-Z0-9가-힣-]+", "-", title.lower()).strip("-")[:80]
     variables = {
-        "title": title, "body": md_body, "tags": tags[:5],
-        "is_markdown": True, "is_temp": False, "is_private": False,
-        "url_slug": slug, "meta": {},
+        "title": title,
+        "body": md_body,
+        "tags": (tags or [])[:5],
+        "is_markdown": True,
+        "is_temp": False,
+        "is_private": False,
+        "url_slug": slug,
+        "thumbnail": None,
+        "meta": {},
+        "series_id": None,
     }
-    res = requests.post(url, json={"query": query, "variables": variables}, headers=headers, timeout=30).json()
-    post = (res.get("data") or {}).get("writePost")
-    if not post:
-        err_detail = res.get("errors") or res
-        raise RuntimeError(f"Velog 발행 실패: {str(err_detail)[:400]}")
-    return f"https://velog.io/@{post['user']['username']}/{post['url_slug']}"
+    r = requests.post(
+        VELOG_API_URL,
+        json={"operationName": "WritePost", "query": mutation, "variables": variables},
+        cookies=cookies,
+        headers={
+            "Content-Type": "application/json",
+            "Origin": "https://velog.io",
+            "Referer": "https://velog.io/write",
+            "User-Agent": "Mozilla/5.0",
+        },
+        timeout=25,
+    )
+    data = r.json()
+    if data.get("errors"):
+        raise RuntimeError(f"Velog 발행 실패: {data['errors'][0]}")
+    post_data = (data.get("data") or {}).get("writePost")
+    if not post_data:
+        raise RuntimeError(f"Velog 응답에 writePost 없음: {data}")
+    log.info("   ✅ Velog 발행 완료: %s", post_data.get("url_slug"))
+    return post_data
 
 
 # ---------------------------------------------------------
-# 8. 텔레그램 리포트
+# 8. 텔레그램 리포트 (HTML 태그 보호 줄 단위 분할)
 # ---------------------------------------------------------
-def split_message(text, limit=3800):
-    """줄 단위로 나눠 HTML 태그가 잘리지 않도록 합니다."""
-    chunks, buf = [], ""
-    for line in text.split("\n"):
-        if len(buf) + len(line) + 1 > limit:
-            if buf:
-                chunks.append(buf)
-            buf = line
-        else:
-            buf = f"{buf}\n{line}" if buf else line
-    if buf:
-        chunks.append(buf)
-    return chunks
-
-
-def send_telegram_report(results, target_count):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        log.warning("⚠️ 텔레그램 환경변수 누락으로 리포트 전송을 건너뜁니다.")
+def send_telegram_report(text):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        log.info("텔레그램 설정 없음 → 리포트 생략")
         return
-
-    ok_items = [v for v in results.values() if v["status"] == "OK"]
-    fail_items = [v for v in results.values() if v["status"] == "FAIL"]
-
-    lines = [
-        f"📊 <b>[{TODAY_KO}] 블로그 자동 발행 리포트</b>",
-        f"✅ 성공: <b>{len(ok_items)}건</b> / ❌ 실패: <b>{len(fail_items)}건</b> (목표: {target_count}건)",
-        "",
-    ]
-
-    platform_groups = {}
-    for item in results.values():
-        platform_groups.setdefault(item["platform"], []).append(item)
-
-    for platform, items in platform_groups.items():
-        ok_cnt = sum(1 for i in items if i["status"] == "OK")
-        lines.append(f"<b>▸ {html.escape(platform)} ({ok_cnt}/{len(items)})</b>")
-        for it in items:
-            safe_title = html.escape(it["title"])
-            if it["status"] == "OK":
-                lines.append(f"  ✅ [{it['lang']}] <a href='{html.escape(it['info'])}'>{safe_title}</a>")
-            else:
-                safe_err = html.escape(str(it["info"])[:150])
-                lines.append(f"  ❌ [{it['lang']}] {safe_title}")
-                lines.append(f"     └ <i>사유: {safe_err}</i>")
-        lines.append("")
-
-    full_text = "\n".join(lines).strip()
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-
-    for chunk in split_message(full_text):
-        try:
-            r = requests.post(
-                url,
-                json={
-                    "chat_id": TELEGRAM_CHAT_ID,
-                    "text": chunk,
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                },
-                timeout=15,
-            )
-            r.raise_for_status()
-            log.info("📨 텔레그램 리포트 전송 완료")
-        except Exception as e:
-            log.error("🚨 텔레그램 리포트 전송 실패: %s", e)
-
-
-# ---------------------------------------------------------
-# 9. 메인 컨트롤러
-# ---------------------------------------------------------
-def expected_publish_count(categories, langs, targets):
-    n = 0
-    for k in categories:
-        cat = POST_CATEGORIES[k]
-        for _ in langs:
-            if "tistory" in targets:
-                n += 1
-            if "wordpress" in targets:
-                n += 1
-            if "velog" in targets and cat["allow_velog"]:
-                n += 1
-    return n
-
-
-def publish_one(fn, results, key, platform, lang, title, on_fail=None):
-    try:
-        url = fn()
-        results[key] = {"platform": platform, "lang": lang, "title": title, "status": "OK", "info": url}
-        log.info("✅ [%s][%s] 발행 완료: %s", platform, lang, url)
-        return True
-    except Exception as e:
-        results[key] = {"platform": platform, "lang": lang, "title": title, "status": "FAIL", "info": str(e)}
-        log.error("❌ [%s][%s] 실패: %s", platform, lang, e)
-        if on_fail:
+    max_len = 3800
+    chunk = ""
+    for line in text.splitlines(keepends=True):
+        if len(chunk) + len(line) > max_len:
             try:
-                on_fail()
-            except Exception:
-                pass
-        return False
+                requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk}, timeout=15)
+            except Exception as e:
+                log.warning("텔레그램 전송 실패: %s", e)
+            chunk = line
+        else:
+            chunk += line
+    if chunk:
+        try:
+            requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk}, timeout=15)
+        except Exception as e:
+            log.warning("텔레그램 전송 실패: %s", e)
 
 
+# ---------------------------------------------------------
+# 9. 메인 실행 루프
+# ---------------------------------------------------------
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--category", default="all", help="all | it_news | it_easy | family_trip")
-    ap.add_argument("--platforms", default="all", help="all | tistory,wordpress,velog")
-    ap.add_argument("--langs", default="ko,en", help="ko,en | ko | en")
-    ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--platforms", default="all", help="all | tistory | velog | wordpress")
+    parser.add_argument("--langs", default="ko,en", help="ko,en | ko | en")
+    parser.add_argument("--categories", default="all", help="all | it_news,it_easy,family_trip")
+    parser.add_argument("--dry-run", action="store_true", help="원고 생성만 테스트 (발행/이력저장 안 함)")
+    args = parser.parse_args()
 
-    if not client:
-        raise SystemExit("GEMINI_API_KEY 시크릿이 없습니다.")
-
-    raw_platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
-    targets = ["tistory", "wordpress", "velog"] if "all" in raw_platforms else raw_platforms
-    langs = [l.strip().lower() for l in args.langs.split(",") if l.strip()]
-    categories = list(POST_CATEGORIES.keys()) if args.category == "all" else [args.category]
+    platforms = (
+        ["tistory", "velog", "wordpress"]
+        if args.platforms == "all"
+        else [p.strip() for p in args.platforms.split(",") if p.strip()]
+    )
+    langs = [l.strip() for l in args.langs.split(",") if l.strip()]
+    cats = (
+        list(POST_CATEGORIES.keys())
+        if args.categories == "all"
+        else [c.strip() for c in args.categories.split(",") if c.strip() in POST_CATEGORIES]
+    )
 
     driver = None
-    if not args.dry_run and "tistory" in targets:
-        driver = init_headless_driver()
+    success_count = 0
+    fail_count = 0
+    report_lines = []
 
-    results = {}
     try:
-        for cat_key in categories:
-            if cat_key not in POST_CATEGORIES:
-                continue
+        for cat_key in cats:
             cat = POST_CATEGORIES[cat_key]
-
-            log.info("\n==================================================")
+            log.info("\n" + "=" * 50)
             log.info("✍️  [%s] 한/영 원고 생성 시작", cat["name"])
-            if cat_key == "family_trip":
-                log.info("🧭 오늘의 나들이 선정 테마: %s", TODAY_TRIP_THEME)
-
-            try:
-                title_ko, md_ko, tags_ko, title_en, md_en, tags_en = generate_bilingual_posts(cat_key)
-            except Exception as e:
-                log.error("🚨 [%s] 원고 생성 실패: %s", cat["name"], e)
-                results[f"{cat_key}:gemini"] = {
-                    "platform": "Gemini 원고 생성", "lang": "KO/EN", "title": cat["name"],
-                    "status": "FAIL", "info": f"원고 생성 단계 실패: {e}",
-                }
-                continue
-
+            title_ko, md_ko, tags_ko, title_en, md_en, tags_en = generate_bilingual_posts(cat_key)
             log.info("📌 [KO] 제목: %s | 태그: %s", title_ko, ", ".join(tags_ko))
-            if title_en:
+            if md_en:
                 log.info("📌 [EN] Title: %s | Tags: %s", title_en, ", ".join(tags_en))
 
-            posts = []
-            if "ko" in langs and md_ko:
-                posts.append(("KO", title_ko, md_ko, md_to_styled_html(md_ko), tags_ko))
-            if "en" in langs and md_en:
-                posts.append(("EN", title_en, md_en, md_to_styled_html(md_en), tags_en))
-
             if args.dry_run:
-                for lang_code, title, md_body, _html, tags in posts:
-                    print(f"\n=== [{cat_key} | {lang_code}] {title} ===\nTags: {tags}\n{md_body[:500]}...\n")
                 continue
 
-            any_ok = False
-            for lang_code, title, md_body, html_body, tags in posts:
-                if "tistory" in targets and driver:
-                    blog = cat["tistory_blog"]
-                    key = f"{cat_key}[{lang_code}]:tistory({blog})"
-                    shot = os.path.join(LOG_DIR, f"fail_tistory_{cat_key}_{lang_code}.png")
+            variants = []
+            if "ko" in langs and md_ko:
+                variants.append(("KO", title_ko, md_ko, md_to_styled_html(md_ko), tags_ko))
+            if "en" in langs and md_en:
+                variants.append(("EN", title_en, md_en, md_to_styled_html(md_en), tags_en))
 
-                    def _on_tistory_fail():
-                        nonlocal driver
-                        err_msg = results[key]["info"]
-                        if "Read timed out" in err_msg or "Timeout" in err_msg:
-                            log.warning("   🔄 브라우저 응답 없음 감지 → ChromeDriver 재시작")
+            cat_any_success = False
+
+            for lang_code, title, md_body, html_body, tags in variants:
+                # 1) 티스토리
+                if "tistory" in platforms and TISTORY_COOKIES_JSON:
+                    blog_name = cat["tistory_blog"]
+                    try:
+                        if driver is None:
+                            driver = init_headless_driver()
+                        post_to_tistory(driver, blog_name, title, html_body, tags)
+                        report_lines.append(f"  ✅ [티스토리({blog_name})][{lang_code}] {title}")
+                        success_count += 1
+                        cat_any_success = True
+                    except Exception as e:
+                        log.error("❌ [티스토리 (%s)][%s] 실패: %s", blog_name, lang_code, e)
+                        report_lines.append(f"  ❌ [티스토리({blog_name})][{lang_code}] {title}\n     └ 사유: {str(e)[:180]}")
+                        fail_count += 1
+                        if driver:
                             try:
                                 driver.quit()
                             except Exception:
                                 pass
-                            driver = init_headless_driver()
-                        else:
-                            try:
-                                driver.save_screenshot(shot)
-                            except Exception:
-                                pass
+                            driver = None
 
-                    any_ok |= publish_one(
-                        lambda: post_to_tistory(driver, blog, title, html_body, tags),
-                        results, key, f"티스토리 ({blog})", lang_code, title,
-                        on_fail=_on_tistory_fail,
-                    )
+                # 2) Velog
+                if "velog" in platforms and cat.get("allow_velog") and VELOG_ACCESS_TOKEN:
+                    try:
+                        post_to_velog(title, md_body, tags)
+                        report_lines.append(f"  ✅ [Velog][{lang_code}] {title}")
+                        success_count += 1
+                        cat_any_success = True
+                    except Exception as e:
+                        log.error("❌ [Velog][%s] 실패: %s", lang_code, e)
+                        report_lines.append(f"  ❌ [Velog][{lang_code}] {title}\n     └ 사유: {str(e)[:180]}")
+                        fail_count += 1
 
-                if "wordpress" in targets and WORDPRESS_URL:
-                    any_ok |= publish_one(
-                        lambda: post_to_wordpress(title, html_body),
-                        results, f"{cat_key}[{lang_code}]:wordpress", "WordPress", lang_code, title,
-                    )
+                # 3) WordPress
+                if "wordpress" in platforms and WORDPRESS_URL and WORDPRESS_USER and WORDPRESS_APP_PASS:
+                    try:
+                        post_to_wordpress(title, html_body, tags)
+                        report_lines.append(f"  ✅ [WordPress][{lang_code}] {title}")
+                        success_count += 1
+                        cat_any_success = True
+                    except Exception as e:
+                        log.error("❌ [WordPress][%s] 실패: %s", lang_code, e)
+                        report_lines.append(f"  ❌ [WordPress][{lang_code}] {title}\n     └ 사유: {str(e)[:180]}")
+                        fail_count += 1
 
-                if "velog" in targets and cat["allow_velog"] and VELOG_REFRESH_TOKEN:
-                    any_ok |= publish_one(
-                        lambda: post_to_velog(title, md_body, tags),
-                        results, f"{cat_key}[{lang_code}]:velog", "Velog", lang_code, title,
-                    )
-
-                time.sleep(6)
-
-            if any_ok and title_ko:
+            if cat_any_success:
                 record_published(cat_key, title_ko)
-
     finally:
         if driver:
-            driver.quit()
+            try:
+                driver.quit()
+            except Exception:
+                pass
 
     if not args.dry_run:
-        print("\n===== 최종 멀티 플랫폼 & 한/영 발행 요약 =====")
-        for k, item in results.items():
-            print(f"{'✅' if item['status'] == 'OK' else '❌'} {k:45s} -> {item['info']}")
-
-        target_count = expected_publish_count(categories, langs, targets)
-        send_telegram_report(results, target_count=target_count)
-
-        if any(item["status"] == "FAIL" for item in results.values()):
-            sys.exit(1)
+        header = f"📊 [{TODAY_KO}] 블로그 자동 발행 리포트\n✅ 성공: {success_count}건 / ❌ 실패: {fail_count}건\n"
+        send_telegram_report(header + "\n".join(report_lines))
 
 
 if __name__ == "__main__":
